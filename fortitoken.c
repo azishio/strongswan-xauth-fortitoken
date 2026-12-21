@@ -18,6 +18,8 @@ static atomic_flag busy = ATOMIC_FLAG_INIT;
 static bool ask(bool token, chunk_t *answer)
 {
 	char *args[] = {
+		/* Also bound a helper that stalls outside its own prompt loop. */
+		"/usr/bin/timeout", "--kill-after=2s", "35s",
 		"/usr/bin/systemd-ask-password", "--no-tty", "--timeout=30", "-n",
 		token ? "VPN: FortiToken (6 digits)" : "VPN: XAuth password", NULL,
 	};

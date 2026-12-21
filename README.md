@@ -90,8 +90,11 @@ sudo swanctl --list-sas
 
 The prompts are `VPN: XAuth password` and `VPN: FortiToken (6 digits)`.
 Each invocation of systemd-ask-password has a 30-second timeout. A prompt
-blocks one charon worker. The plugin allows one active conversation per
-daemon. Reauthentication needs a person present. The plugin clears its own
+blocks one charon worker. GNU coreutils `/usr/bin/timeout` supervises the
+helper with a 35-second limit and a two-second kill grace period. The plugin
+allows one active conversation per daemon until charon destroys the XAuth
+method. A stalled exchange can prevent other interactive connections during
+that time. Reauthentication needs a person present. The plugin clears its own
 input buffer after copying the response into the strongSwan payload. Avoid
 sensitive daemon logging, core dumps and publishing raw traces.
 

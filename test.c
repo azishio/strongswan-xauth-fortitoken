@@ -26,6 +26,9 @@ process_t *process_start(char *const argv[], char *const envp[],
 	int fds[2];
 
 	assert(input && !envp && !in && out && !err && close_all);
+	assert(streq(argv[0], "/usr/bin/timeout"));
+	assert(streq(argv[1], "--kill-after=2s") && streq(argv[2], "35s"));
+	argv += 3;
 	assert(streq(argv[0], "/usr/bin/systemd-ask-password"));
 	assert(streq(argv[1], "--no-tty") && streq(argv[2], "--timeout=30"));
 	assert(streq(argv[3], "-n") && !argv[5]);
@@ -97,6 +100,31 @@ static void exchange(xauth_method_t *method, bool first,
 	reply->destroy(reply);
 }
 
+static void reject_type(bool duplicate)
+{
+	xauth_method_t *method = create("fortitoken:interactive");
+	cp_payload_t *req = cp_payload_create_type(PLV1_CONFIGURATION, CFG_REQUEST);
+	cp_payload_t *reply = NULL;
+
+	if (duplicate)
+	{
+		req->add_attribute(req, configuration_attribute_create_value(XAUTH_TYPE, 0));
+		req->add_attribute(req, configuration_attribute_create_value(XAUTH_TYPE, 0));
+	}
+	else
+	{
+		req->add_attribute(req, configuration_attribute_create_chunk(
+			PLV1_CONFIGURATION_ATTRIBUTE, XAUTH_TYPE, chunk_from_chars(0, 0)));
+	}
+	req->add_attribute(req, configuration_attribute_create_chunk(
+		PLV1_CONFIGURATION_ATTRIBUTE, XAUTH_USER_NAME, chunk_empty));
+	req->add_attribute(req, configuration_attribute_create_chunk(
+		PLV1_CONFIGURATION_ATTRIBUTE, XAUTH_USER_PASSWORD, chunk_empty));
+	assert(method && method->process(method, req, &reply) == FAILED && !reply);
+	req->destroy(req);
+	method->destroy(method);
+}
+
 int main(void)
 {
 	char *backend = "fortitoken:interactive";
@@ -111,6 +139,9 @@ int main(void)
 	assert(lib->plugins->load(lib->plugins, ""));
 	user = identification_create_from_string("alice");
 	assert(!create(NULL) && !create("fortitoken") && !create("fortitoken:other"));
+
+	reject_type(FALSE);
+	reject_type(TRUE);
 
 	char *tokens[] = {"012345", "678901", "", "12345", "1234567", "12a456", "123456\n"};
 	for (size_t i = 0; i < countof(tokens); i++)
