@@ -11,7 +11,6 @@ static char *input;
 static int exit_code;
 static int request_type = -1;
 static char *label;
-static bool expect_token;
 static identification_t *user, *server;
 
 static bool waited(process_t *child, int *code)
@@ -33,8 +32,7 @@ process_t *process_start(char *const argv[], char *const envp[],
 	assert(streq(argv[0], "/usr/bin/systemd-ask-password"));
 	assert(streq(argv[1], "--no-tty") && streq(argv[2], "--timeout=30"));
 	assert(streq(argv[3], "-n") && !argv[5]);
-	assert(streq(argv[4], expect_token ? "VPN: FortiToken (6 digits)" :
-										 "VPN: XAuth password"));
+	assert(streq(argv[4], "VPN: FortiToken (6 digits)"));
 	assert(pipe(fds) == 0);
 	assert(write(fds[1], input, strlen(input)) == (ssize_t)strlen(input));
 	close(fds[1]);
@@ -49,9 +47,8 @@ static xauth_method_t *create(char *name)
 										 server, user);
 }
 
-static void check_exchange(xauth_method_t *method, bool first,
-						   configuration_attribute_type_t field,
-						   char *value, bool ok, bool stored)
+static void exchange(xauth_method_t *method, bool first,
+					 configuration_attribute_type_t field, char *value, bool ok)
 {
 	cp_payload_t *req = cp_payload_create_type(PLV1_CONFIGURATION, CFG_REQUEST);
 	cp_payload_t *reply = NULL;
@@ -72,8 +69,7 @@ static void check_exchange(xauth_method_t *method, bool first,
 	req->add_attribute(req, configuration_attribute_create_chunk(
 		PLV1_CONFIGURATION_ATTRIBUTE, field,
 		chunk_from_str(label ?: (first ? "Password:" : "TOTP:"))));
-	input = stored ? NULL : value;
-	expect_token = !first;
+	input = first ? NULL : value;
 	assert(method->process(method, req, &reply) == (ok ? NEED_MORE : FAILED));
 	req->destroy(req);
 	assert(!input);
@@ -102,31 +98,29 @@ static void check_exchange(xauth_method_t *method, bool first,
 	reply->destroy(reply);
 }
 
-static void exchange(xauth_method_t *method, bool first,
-					 configuration_attribute_type_t field, char *value, bool ok)
-{
-	check_exchange(method, first, field, value, ok, FALSE);
-}
-
 static void stored_password(char *expected)
 {
 	xauth_method_t *method = create("fortitoken:stored");
 	assert(method);
-	check_exchange(method, TRUE, XAUTH_USER_PASSWORD, expected, expected != NULL, TRUE);
+	exchange(method, TRUE, XAUTH_USER_PASSWORD, expected, expected != NULL);
 	exchange(method, FALSE, XAUTH_USER_PASSWORD, expected ? "012345" : NULL,
 			 expected != NULL);
 	method->destroy(method);
 }
 
-static void check_credentials(void)
+static void check_credentials(mem_cred_t *creds)
 {
-	mem_cred_t *creds = mem_cred_create();
 	identification_t *other = identification_create_from_string("@two.example.org");
 
 	lib->credmgr->add_set(lib->credmgr, &creds->set);
 	creds->add_shared(creds, shared_key_create(SHARED_IKE,
 		chunk_clone(chunk_from_str("wrong type"))), user->clone(user), NULL);
 	stored_password(NULL);
+
+	creds->add_shared(creds, shared_key_create(SHARED_EAP, chunk_alloc(1025)),
+					  user->clone(user), NULL);
+	stored_password(NULL);
+	creds->clear(creds);
 
 	creds->add_shared(creds, shared_key_create(SHARED_EAP,
 		chunk_clone(chunk_from_str("user only"))), user->clone(user), NULL);
@@ -141,29 +135,11 @@ static void check_credentials(void)
 	server->destroy(server);
 	server = other;
 	stored_password("second gateway");
-
-	xauth_method_t *method = create("fortitoken:stored");
-	assert(method);
-	check_exchange(method, TRUE, XAUTH_USER_PASSWORD, "second gateway", TRUE, TRUE);
-	exchange(method, FALSE, XAUTH_USER_PASSWORD, "invalid", FALSE);
-	method->destroy(method);
-
-	method = create("fortitoken:interactive");
-	assert(method);
-	exchange(method, TRUE, XAUTH_USER_PASSWORD, "typed", TRUE);
-	method->destroy(method);
-
-	creds->clear(creds);
-	creds->add_shared(creds, shared_key_create(SHARED_EAP, chunk_alloc(1025)),
-					  user->clone(user), NULL);
-	stored_password(NULL);
-	lib->credmgr->remove_set(lib->credmgr, &creds->set);
-	creds->destroy(creds);
 }
 
 static void reject_type(bool duplicate)
 {
-	xauth_method_t *method = create("fortitoken:interactive");
+	xauth_method_t *method = create("fortitoken:stored");
 	cp_payload_t *req = cp_payload_create_type(PLV1_CONFIGURATION, CFG_REQUEST);
 	cp_payload_t *reply = NULL;
 
@@ -188,7 +164,7 @@ static void reject_type(bool duplicate)
 
 int main(void)
 {
-	char *backend = "fortitoken:interactive";
+	char *backend = "fortitoken:stored";
 	xauth_method_t *method;
 
 	assert(library_init("", "fortitoken-test"));
@@ -202,7 +178,9 @@ int main(void)
 	server = identification_create_from_string("@one.example.org");
 	assert(!create(NULL) && !create("fortitoken") && !create("fortitoken:other"));
 
-	check_credentials();
+	assert(!create("fortitoken:interactive"));
+	mem_cred_t *creds = mem_cred_create();
+	check_credentials(creds);
 	reject_type(FALSE);
 	reject_type(TRUE);
 
@@ -211,7 +189,7 @@ int main(void)
 	{
 		method = create(backend);
 		assert(method && !create(backend));
-		exchange(method, TRUE, XAUTH_USER_PASSWORD, "fake password", TRUE);
+		exchange(method, TRUE, XAUTH_USER_PASSWORD, "second gateway", TRUE);
 		exchange(method, FALSE, i == 1 ? XAUTH_PASSCODE : XAUTH_USER_PASSWORD,
 				 tokens[i], i < 2);
 		exchange(method, FALSE, XAUTH_USER_PASSWORD, NULL, FALSE);
@@ -222,7 +200,7 @@ int main(void)
 	exchange(method, FALSE, XAUTH_USER_PASSWORD, NULL, FALSE);
 	method->destroy(method);
 	method = create(backend);
-	exchange(method, TRUE, XAUTH_USER_PASSWORD, "fake", TRUE);
+	exchange(method, TRUE, XAUTH_USER_PASSWORD, "second gateway", TRUE);
 	exchange(method, TRUE, XAUTH_USER_PASSWORD, NULL, FALSE);
 	method->destroy(method);
 	method = create(backend);
@@ -232,7 +210,7 @@ int main(void)
 
 	method = create(backend);
 	request_type = 0;
-	exchange(method, TRUE, XAUTH_USER_PASSWORD, "dummy", TRUE);
+	exchange(method, TRUE, XAUTH_USER_PASSWORD, "second gateway", TRUE);
 	request_type = 2;
 	label = "";
 	exchange(method, FALSE, XAUTH_USER_PASSWORD, "123456", TRUE);
@@ -241,7 +219,7 @@ int main(void)
 	method = create(backend);
 	request_type = -1;
 	label = "Password:";
-	exchange(method, TRUE, XAUTH_USER_PASSWORD, "dummy", TRUE);
+	exchange(method, TRUE, XAUTH_USER_PASSWORD, "second gateway", TRUE);
 	exchange(method, FALSE, XAUTH_USER_PASSWORD, NULL, FALSE);
 	method->destroy(method);
 
@@ -252,11 +230,14 @@ int main(void)
 
 	method = create(backend);
 	label = NULL;
+	exchange(method, TRUE, XAUTH_USER_PASSWORD, "second gateway", TRUE);
 	exit_code = 1;
-	exchange(method, TRUE, XAUTH_USER_PASSWORD, "cancelled", FALSE);
+	exchange(method, FALSE, XAUTH_USER_PASSWORD, "012345", FALSE);
 	exchange(method, FALSE, XAUTH_USER_PASSWORD, NULL, FALSE);
 	method->destroy(method);
 
+	lib->credmgr->remove_set(lib->credmgr, &creds->set);
+	creds->destroy(creds);
 	server->destroy(server);
 	user->destroy(user);
 	libcharon_deinit();

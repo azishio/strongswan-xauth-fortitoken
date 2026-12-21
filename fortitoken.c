@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-/* Interactive, peer-only IKEv1 XAuth for two successive FortiToken requests. */
+/* IKEv1 XAuth peer with a stored password and an interactive FortiToken code. */
 #include <sa/xauth/xauth_method.h>
 #include <utils/process.h>
 #include <errno.h>
@@ -8,20 +8,20 @@
 
 typedef struct {
 	xauth_method_t method;
-	identification_t *user, *server; /* server is set only for :stored */
+	identification_t *user, *server;
 	enum { PASSWORD, TOKEN, DONE } stage;
 } peer_t;
 
 /* anti-overengineering: one system agent per daemon. Use session-specific agents for concurrency. */
 static atomic_flag busy = ATOMIC_FLAG_INIT;
 
-static bool ask(bool token, chunk_t *answer)
+static bool ask_token(chunk_t *answer)
 {
 	char *args[] = {
 		/* Also bound a helper that stalls outside its own prompt loop. */
 		"/usr/bin/timeout", "--kill-after=2s", "35s",
 		"/usr/bin/systemd-ask-password", "--no-tty", "--timeout=30", "-n",
-		token ? "VPN: FortiToken (6 digits)" : "VPN: XAuth password", NULL,
+		"VPN: FortiToken (6 digits)", NULL,
 	};
 	int fd, status;
 	process_t *child = process_start(args, NULL, NULL, &fd, NULL, TRUE);
@@ -46,24 +46,15 @@ static bool ask(bool token, chunk_t *answer)
 		len += n;
 	}
 	close(fd);
-	if (!child->wait(child, &status) || status || n != 0 || !len ||
-		memchr(answer->ptr, 0, len) || memchr(answer->ptr, '\n', len) ||
-		memchr(answer->ptr, '\r', len))
+	if (!child->wait(child, &status) || status || n != 0 || len != 6)
 	{
 		return FALSE;
 	}
-	if (token)
+	for (size_t i = 0; i < len; i++)
 	{
-		if (len != 6)
+		if (answer->ptr[i] < '0' || answer->ptr[i] > '9')
 		{
 			return FALSE;
-		}
-		for (size_t i = 0; i < len; i++)
-		{
-			if (answer->ptr[i] < '0' || answer->ptr[i] > '9')
-			{
-				return FALSE;
-			}
 		}
 	}
 	answer->len = len;
@@ -177,7 +168,7 @@ static status_t respond(xauth_method_t *method, cp_payload_t *in, cp_payload_t *
 {
 	peer_t *peer = (peer_t*)method;
 	bool token = peer->stage == TOKEN;
-	uint8_t buf[1025];
+	uint8_t buf[7]; /* Six digits plus one byte to detect excess input. */
 	chunk_t answer = chunk_from_thing(buf);
 	shared_key_t *password = NULL;
 	configuration_attribute_type_t field;
@@ -195,7 +186,7 @@ static status_t respond(xauth_method_t *method, cp_payload_t *in, cp_payload_t *
 		DBG1(DBG_IKE, "unsupported FortiToken XAuth request");
 		return FAILED;
 	}
-	if (!token && peer->server)
+	if (!token)
 	{
 		/* Match xauth-generic's peer and server lookup. */
 		password = lib->credmgr->get_shared(lib->credmgr, SHARED_EAP,
@@ -206,14 +197,14 @@ static status_t respond(xauth_method_t *method, cp_payload_t *in, cp_payload_t *
 			return FAILED;
 		}
 		answer = password->get_key(password);
-		if (!answer.len || answer.len >= sizeof(buf))
+		if (!answer.len || answer.len > 1024)
 		{
 			password->destroy(password);
 			DBG1(DBG_IKE, "invalid stored XAuth password length");
 			return FAILED;
 		}
 	}
-	else if (!ask(token, &answer))
+	else if (!ask_token(&answer))
 	{
 		memwipe(buf, sizeof(buf));
 		DBG1(DBG_IKE, "FortiToken prompt failed or input was invalid");
@@ -250,7 +241,7 @@ static void destroy_peer(xauth_method_t *method)
 {
 	peer_t *peer = (peer_t*)method;
 	peer->user->destroy(peer->user);
-	DESTROY_IF(peer->server);
+	peer->server->destroy(peer->server);
 	free(peer);
 	atomic_flag_clear(&busy);
 }
@@ -259,11 +250,9 @@ static xauth_method_t *create_peer(identification_t *server,
 								   identification_t *user, char *profile)
 {
 	peer_t *peer;
-	bool stored = profile && streq(profile, "stored");
 
 	/* Without an explicit backend charon may try every registered method. */
-	if (!profile || (!stored && !streq(profile, "interactive")) ||
-		!user || (stored && !server) ||
+	if (!profile || !streq(profile, "stored") || !user || !server ||
 		atomic_flag_test_and_set(&busy))
 	{
 		return NULL;
@@ -276,7 +265,7 @@ static xauth_method_t *create_peer(identification_t *server,
 			.destroy = destroy_peer,
 		},
 		.user = user->clone(user),
-		.server = stored ? server->clone(server) : NULL,
+		.server = server->clone(server),
 		.stage = PASSWORD,
 	);
 	return &peer->method;

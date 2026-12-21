@@ -1,7 +1,7 @@
 # strongswan-xauth-fortitoken
 
 An experimental Linux client plugin for strongSwan IKEv1 XAuth. Use the
-same saved password as `xauth-generic` or enter it interactively. When the
+same saved password as `xauth-generic`. When the
 gateway requests a separate token, enter the six-digit code shown in the
 FortiToken app. The plugin never needs a TOTP seed.
 
@@ -59,16 +59,12 @@ local_xauth {
 ```
 
 Keep the first local round at `round = 0`. Use manual initiation and verify
-the gateway's IKE identity. Select one profile explicitly.
+the gateway's IKE identity. The gateway decides whether to require a second
+factor. The plugin cannot enforce MFA if the gateway accepts a password alone.
 
-| Local XAuth method | Password | Six-digit code |
-| --- | --- | --- |
-| `xauth-fortitoken:stored` | strongSwan credential manager | Prompt |
-| `xauth-fortitoken:interactive` | Prompt, even if saved | Prompt |
-
-Existing interactive connections keep their behavior. The gateway decides
-whether to require a second factor. The plugin cannot enforce MFA if the
-gateway accepts a password alone.
+**Upgrading** — The only supported method is `xauth-fortitoken:stored`.
+If you used `:interactive`, configure and verify the saved credential before
+switching to `:stored`. The old profile and unqualified method are rejected.
 
 ### Saved passwords
 
@@ -98,9 +94,9 @@ to a connection. With different passwords for the same login, replace
 entry, using the respective verified IKE identity and type. The IKE ID
 can differ from the gateway hostname. A matching gateway takes priority,
 but either owner alone can still match. These IDs do not enforce isolation.
-Use `:interactive` and avoid adding overlapping secrets if the match is
-uncertain. Load credentials from the complete configuration to avoid
-unloading unrelated credentials.
+Do not initiate a connection if the credential match is uncertain.
+Load credentials from the complete configuration to avoid unloading
+unrelated credentials.
 
 Loading a new plugin requires restarting charon. **A restart interrupts all
 VPNs on that daemon.** In a maintenance window on a system using charon-systemd,
@@ -127,13 +123,12 @@ sudo swanctl --initiate --child example-net --timeout 90
 sudo swanctl --list-sas
 ```
 
-Only `:interactive` asks for `VPN: XAuth password`. Both profiles ask for
-`VPN: FortiToken (6 digits)` when the token request arrives.
+The only prompt is `VPN: FortiToken (6 digits)`. Enter the current code.
 Each invocation of systemd-ask-password has a 30-second timeout. A prompt
 blocks one charon worker. GNU coreutils `/usr/bin/timeout` supervises the
 helper with a 35-second limit and a two-second kill grace period. The plugin
 allows one active conversation per daemon until charon destroys the XAuth
-method. A stalled exchange can prevent other interactive connections during
+method. A stalled exchange can prevent other FortiToken connections during
 that time. Reauthentication needs a person present. The plugin clears its own
 input buffer after copying the response into the strongSwan payload. Avoid
 sensitive daemon logging, core dumps and publishing raw traces.
@@ -149,9 +144,9 @@ sensitive daemon logging, core dumps and publishing raw traces.
 
 The plugin rejects extra rounds, unrecognized second prompts, CHAP,
 challenge-response attributes, empty answers and invalid codes. Passwords
-are limited to 1024 bytes. Interactive input excludes NUL and line breaks.
-A rejected request produces no credentials. The daemon handles final XAuth status. If your device
-uses a different flow, report only sanitized attribute names, order and
+are limited to 1024 bytes. A rejected request produces no credentials.
+The daemon handles final XAuth status. If your device uses a different
+flow, report only sanitized attribute names, order and
 non-sensitive prompt labels. Never include passwords, codes, keys or packet dumps.
 
 ## License
