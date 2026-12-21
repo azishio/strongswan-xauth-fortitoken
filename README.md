@@ -1,9 +1,9 @@
 # strongswan-xauth-fortitoken
 
-An experimental Linux client plugin for strongSwan IKEv1 XAuth. It asks for
-a password, then prompts for a six-digit FortiToken code when the gateway
-sends a separate token request. Enter the code shown in the app. The plugin
-does not need a TOTP seed or use saved XAuth passwords.
+An experimental Linux client plugin for strongSwan IKEv1 XAuth. Use the
+same saved password as `xauth-generic` or enter it interactively. When the
+gateway requests a separate token, enter the six-digit code shown in the
+FortiToken app. The plugin never needs a TOTP seed.
 
 **Status** — Tested offline with Ubuntu strongSwan 6.0.4 and simulated
 requests. No live FortiGate interoperability test yet. This is an unofficial
@@ -31,8 +31,9 @@ The configure step generates headers only. It does not install strongSwan.
 The build requires GNU Make, a C11 compiler, and the installed libstrongswan
 and libcharon libraries under `/usr/lib/ipsec` (override `IPSECDIR` if needed).
 Run tests as an ordinary user. The test loads the shared object into a
-separate libcharon instance, uses real configuration payloads and substitutes
-a pipe with dummy responses for the password agent. It does not start a VPN.
+separate libcharon instance, uses an in-memory credential set and real
+configuration payloads, and substitutes a pipe for the password agent.
+It does not start a VPN.
 
 ## Enable on a test host
 
@@ -52,22 +53,60 @@ only the local XAuth round. Use your actual login in place of `alice`.
 ```conf
 local_xauth {
     round = 1
-    auth = xauth-fortitoken:interactive
+    auth = xauth-fortitoken:stored
     xauth_id = alice
 }
 ```
 
-Keep the first local round at `round = 0`. Use manual initiation. The
-`:interactive` profile is required to prevent implicit selection by other
-connections. Configure a trusted gateway identity and keep the first-round
-credentials separate. The gateway controls whether a second factor is
-required. The plugin cannot enforce MFA if the gateway accepts a password alone.
+Keep the first local round at `round = 0`. Use manual initiation and verify
+the gateway's IKE identity. Select one profile explicitly.
+
+| Local XAuth method | Password | Six-digit code |
+| --- | --- | --- |
+| `xauth-fortitoken:stored` | strongSwan credential manager | Prompt |
+| `xauth-fortitoken:interactive` | Prompt, even if saved | Prompt |
+
+Existing interactive connections keep their behavior. The gateway decides
+whether to require a second factor. The plugin cannot enforce MFA if the
+gateway accepts a password alone.
+
+### Saved passwords
+
+If `xauth-generic` already uses the right password, reuse that credential.
+The stored profile uses the same `SHARED_EAP` lookup with the XAuth ID and
+the gateway's IKE ID. No extra plugin is required. If the lookup fails, the
+request fails without prompting. The OTP always comes from the agent.
+
+Otherwise, add a top-level [XAuth secret](https://docs.strongswan.org/docs/latest/swanctl/swanctlConf.html)
+to the existing swanctl configuration, for example in a root-only included
+file (mode 0600). Replace the placeholder locally. Keep the IKE pre-shared
+key separate and never save an OTP here.
+
+```conf
+secrets {
+    xauth-example {
+        id = alice
+        secret = "REPLACE_LOCALLY"
+    }
+}
+```
+
+**Shared logins across gateways.** The credential store is shared with
+other EAP and XAuth connections. A section name does not scope a password
+to a connection. With different passwords for the same login, replace
+`id = alice` with `id-1 = alice` and `id-2 = @vpn.example.org` in each
+entry, using the respective verified IKE identity and type. The IKE ID
+can differ from the gateway hostname. A matching gateway takes priority,
+but either owner alone can still match. These IDs do not enforce isolation.
+Use `:interactive` and avoid adding overlapping secrets if the match is
+uncertain. Load credentials from the complete configuration to avoid
+unloading unrelated credentials.
 
 Loading a new plugin requires restarting charon. **A restart interrupts all
 VPNs on that daemon.** In a maintenance window on a system using charon-systemd,
 run `sudo systemctl restart strongswan` and check `sudo swanctl --stats`
-for `xauth-fortitoken`. To revert, restore the previous XAuth round, remove
-only the two files installed above and restart the service again.
+for `xauth-fortitoken`. To revert, restore the previous XAuth round and secrets,
+remove only the two files installed above and restart the service again.
 
 ## Connect
 
@@ -88,7 +127,8 @@ sudo swanctl --initiate --child example-net --timeout 90
 sudo swanctl --list-sas
 ```
 
-The prompts are `VPN: XAuth password` and `VPN: FortiToken (6 digits)`.
+Only `:interactive` asks for `VPN: XAuth password`. Both profiles ask for
+`VPN: FortiToken (6 digits)` when the token request arrives.
 Each invocation of systemd-ask-password has a 30-second timeout. A prompt
 blocks one charon worker. GNU coreutils `/usr/bin/timeout` supervises the
 helper with a 35-second limit and a two-second kill grace period. The plugin
@@ -109,8 +149,8 @@ sensitive daemon logging, core dumps and publishing raw traces.
 
 The plugin rejects extra rounds, unrecognized second prompts, CHAP,
 challenge-response attributes, empty answers and invalid codes. Passwords
-are limited to 1024 bytes with no NUL or line breaks. A rejected request
-produces no credentials. The daemon handles final XAuth status. If your device
+are limited to 1024 bytes. Interactive input excludes NUL and line breaks.
+A rejected request produces no credentials. The daemon handles final XAuth status. If your device
 uses a different flow, report only sanitized attribute names, order and
 non-sensitive prompt labels. Never include passwords, codes, keys or packet dumps.
 

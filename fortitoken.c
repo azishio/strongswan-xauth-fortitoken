@@ -8,11 +8,11 @@
 
 typedef struct {
 	xauth_method_t method;
-	identification_t *user;
+	identification_t *user, *server; /* server is set only for :stored */
 	enum { PASSWORD, TOKEN, DONE } stage;
 } peer_t;
 
-/* System password agents are shared. Don't interleave two VPN conversations. */
+/* anti-overengineering: one system agent per daemon. Use session-specific agents for concurrency. */
 static atomic_flag busy = ATOMIC_FLAG_INIT;
 
 static bool ask(bool token, chunk_t *answer)
@@ -179,6 +179,7 @@ static status_t respond(xauth_method_t *method, cp_payload_t *in, cp_payload_t *
 	bool token = peer->stage == TOKEN;
 	uint8_t buf[1025];
 	chunk_t answer = chunk_from_thing(buf);
+	shared_key_t *password = NULL;
 	configuration_attribute_type_t field;
 	cp_payload_t *reply;
 	int type = -1;
@@ -194,7 +195,25 @@ static status_t respond(xauth_method_t *method, cp_payload_t *in, cp_payload_t *
 		DBG1(DBG_IKE, "unsupported FortiToken XAuth request");
 		return FAILED;
 	}
-	if (!ask(token, &answer))
+	if (!token && peer->server)
+	{
+		/* Match xauth-generic's peer and server lookup. */
+		password = lib->credmgr->get_shared(lib->credmgr, SHARED_EAP,
+											 peer->user, peer->server);
+		if (!password)
+		{
+			DBG1(DBG_IKE, "no stored XAuth password found");
+			return FAILED;
+		}
+		answer = password->get_key(password);
+		if (!answer.len || answer.len >= sizeof(buf))
+		{
+			password->destroy(password);
+			DBG1(DBG_IKE, "invalid stored XAuth password length");
+			return FAILED;
+		}
+	}
+	else if (!ask(token, &answer))
 	{
 		memwipe(buf, sizeof(buf));
 		DBG1(DBG_IKE, "FortiToken prompt failed or input was invalid");
@@ -216,6 +235,7 @@ static status_t respond(xauth_method_t *method, cp_payload_t *in, cp_payload_t *
 	}
 	reply->add_attribute(reply, configuration_attribute_create_chunk(
 		PLV1_CONFIGURATION_ATTRIBUTE, field, answer));
+	DESTROY_IF(password);
 	memwipe(buf, sizeof(buf));
 	*out = reply;
 	return NEED_MORE;
@@ -230,6 +250,7 @@ static void destroy_peer(xauth_method_t *method)
 {
 	peer_t *peer = (peer_t*)method;
 	peer->user->destroy(peer->user);
+	DESTROY_IF(peer->server);
 	free(peer);
 	atomic_flag_clear(&busy);
 }
@@ -238,9 +259,11 @@ static xauth_method_t *create_peer(identification_t *server,
 								   identification_t *user, char *profile)
 {
 	peer_t *peer;
+	bool stored = profile && streq(profile, "stored");
 
 	/* Without an explicit backend charon may try every registered method. */
-	if (!profile || !streq(profile, "interactive") || !user ||
+	if (!profile || (!stored && !streq(profile, "interactive")) ||
+		!user || (stored && !server) ||
 		atomic_flag_test_and_set(&busy))
 	{
 		return NULL;
@@ -253,6 +276,7 @@ static xauth_method_t *create_peer(identification_t *server,
 			.destroy = destroy_peer,
 		},
 		.user = user->clone(user),
+		.server = stored ? server->clone(server) : NULL,
 		.stage = PASSWORD,
 	);
 	return &peer->method;

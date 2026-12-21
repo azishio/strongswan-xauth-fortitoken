@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 /* Load the real plugin into an isolated libcharon, replacing only the agent. */
 #include <daemon.h>
+#include <credentials/sets/mem_cred.h>
 #include <utils/process.h>
 #undef NDEBUG
 #include <assert.h>
@@ -11,7 +12,7 @@ static int exit_code;
 static int request_type = -1;
 static char *label;
 static bool expect_token;
-static identification_t *user;
+static identification_t *user, *server;
 
 static bool waited(process_t *child, int *code)
 {
@@ -45,11 +46,12 @@ process_t *process_start(char *const argv[], char *const envp[],
 static xauth_method_t *create(char *name)
 {
 	return charon->xauth->create_instance(charon->xauth, name, XAUTH_PEER,
-										 user, user);
+										 server, user);
 }
 
-static void exchange(xauth_method_t *method, bool first,
-					 configuration_attribute_type_t field, char *value, bool ok)
+static void check_exchange(xauth_method_t *method, bool first,
+						   configuration_attribute_type_t field,
+						   char *value, bool ok, bool stored)
 {
 	cp_payload_t *req = cp_payload_create_type(PLV1_CONFIGURATION, CFG_REQUEST);
 	cp_payload_t *reply = NULL;
@@ -70,7 +72,7 @@ static void exchange(xauth_method_t *method, bool first,
 	req->add_attribute(req, configuration_attribute_create_chunk(
 		PLV1_CONFIGURATION_ATTRIBUTE, field,
 		chunk_from_str(label ?: (first ? "Password:" : "TOTP:"))));
-	input = value;
+	input = stored ? NULL : value;
 	expect_token = !first;
 	assert(method->process(method, req, &reply) == (ok ? NEED_MORE : FAILED));
 	req->destroy(req);
@@ -98,6 +100,65 @@ static void exchange(xauth_method_t *method, bool first,
 	assert(!it->enumerate(it, &attr));
 	it->destroy(it);
 	reply->destroy(reply);
+}
+
+static void exchange(xauth_method_t *method, bool first,
+					 configuration_attribute_type_t field, char *value, bool ok)
+{
+	check_exchange(method, first, field, value, ok, FALSE);
+}
+
+static void stored_password(char *expected)
+{
+	xauth_method_t *method = create("fortitoken:stored");
+	assert(method);
+	check_exchange(method, TRUE, XAUTH_USER_PASSWORD, expected, expected != NULL, TRUE);
+	exchange(method, FALSE, XAUTH_USER_PASSWORD, expected ? "012345" : NULL,
+			 expected != NULL);
+	method->destroy(method);
+}
+
+static void check_credentials(void)
+{
+	mem_cred_t *creds = mem_cred_create();
+	identification_t *other = identification_create_from_string("@two.example.org");
+
+	lib->credmgr->add_set(lib->credmgr, &creds->set);
+	creds->add_shared(creds, shared_key_create(SHARED_IKE,
+		chunk_clone(chunk_from_str("wrong type"))), user->clone(user), NULL);
+	stored_password(NULL);
+
+	creds->add_shared(creds, shared_key_create(SHARED_EAP,
+		chunk_clone(chunk_from_str("user only"))), user->clone(user), NULL);
+	stored_password("user only");
+	creds->add_shared(creds, shared_key_create(SHARED_EAP,
+		chunk_clone(chunk_from_str("first gateway"))),
+		user->clone(user), server->clone(server), NULL);
+	creds->add_shared(creds, shared_key_create(SHARED_EAP,
+		chunk_clone(chunk_from_str("second gateway"))),
+		user->clone(user), other->clone(other), NULL);
+	stored_password("first gateway");
+	server->destroy(server);
+	server = other;
+	stored_password("second gateway");
+
+	xauth_method_t *method = create("fortitoken:stored");
+	assert(method);
+	check_exchange(method, TRUE, XAUTH_USER_PASSWORD, "second gateway", TRUE, TRUE);
+	exchange(method, FALSE, XAUTH_USER_PASSWORD, "invalid", FALSE);
+	method->destroy(method);
+
+	method = create("fortitoken:interactive");
+	assert(method);
+	exchange(method, TRUE, XAUTH_USER_PASSWORD, "typed", TRUE);
+	method->destroy(method);
+
+	creds->clear(creds);
+	creds->add_shared(creds, shared_key_create(SHARED_EAP, chunk_alloc(1025)),
+					  user->clone(user), NULL);
+	stored_password(NULL);
+	lib->credmgr->remove_set(lib->credmgr, &creds->set);
+	creds->destroy(creds);
 }
 
 static void reject_type(bool duplicate)
@@ -138,8 +199,10 @@ int main(void)
 		"xauth-fortitoken.conf", TRUE, "%s.plugins", lib->ns));
 	assert(lib->plugins->load(lib->plugins, ""));
 	user = identification_create_from_string("alice");
+	server = identification_create_from_string("@one.example.org");
 	assert(!create(NULL) && !create("fortitoken") && !create("fortitoken:other"));
 
+	check_credentials();
 	reject_type(FALSE);
 	reject_type(TRUE);
 
@@ -194,6 +257,7 @@ int main(void)
 	exchange(method, FALSE, XAUTH_USER_PASSWORD, NULL, FALSE);
 	method->destroy(method);
 
+	server->destroy(server);
 	user->destroy(user);
 	libcharon_deinit();
 	library_deinit();
