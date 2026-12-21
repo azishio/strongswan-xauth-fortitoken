@@ -5,9 +5,14 @@ same saved password as `xauth-generic`. When the
 gateway requests a separate token, enter the six-digit code shown in the
 FortiToken app. The plugin never needs a TOTP seed.
 
-**Status** — Tested offline with Ubuntu strongSwan 6.0.4 and simulated
-requests. No live FortiGate interoperability test yet. This is an unofficial
-project for existing IKEv1 deployments. It does not implement IKEv2, SSL VPN,
+**Status** — Tested against one FortiGate with strongSwan 6.0.4 on Ubuntu
+26.04 LTS. IKEv1 Aggressive Mode with a pre-shared key, a saved XAuth
+password and a separate FortiToken prompt established a CHILD_SA. Ping and
+direct DNS queries succeeded through the tunnel. Automatic DNS registration
+failed on the test host.
+
+This is an unofficial project for existing IKEv1 deployments.
+It does not implement IKEv2, SSL VPN,
 push approval or a combined password-plus-code field.
 
 ## Build and test
@@ -27,7 +32,7 @@ swan=$(find "$src" -maxdepth 1 -type d -name 'strongswan-*' -print -quit)
 make -B check SWAN="$swan"
 ```
 
-The configure step generates headers only. It does not install strongSwan.
+The configure step prepares the source tree without installing strongSwan.
 The build requires GNU Make, a C11 compiler, and the installed libstrongswan
 and libcharon libraries under `/usr/lib/ipsec` (override `IPSECDIR` if needed).
 Run tests as an ordinary user. The test loads the shared object into a
@@ -61,6 +66,18 @@ local_xauth {
 Keep the first local round at `round = 0`. Use manual initiation and verify
 the gateway's IKE identity. The gateway decides whether to require a second
 factor. The plugin cannot enforce MFA if the gateway accepts a password alone.
+
+### Why `:stored` is required
+
+The [strongSwan XAuth manager](https://github.com/strongswan/strongswan/blob/6.0.4/src/libcharon/sa/xauth/xauth_manager.c#L107-L150)
+splits the backend name from the profile and passes the profile to the
+plugin. The plugin defines what `stored` means. It uses the credential
+manager for the password and prompts separately for the OTP.
+
+With `auth = xauth`, strongSwan may try several backends. If it tries this
+plugin, the plugin receives the same empty profile (`NULL`) as it would with
+`auth = xauth-fortitoken`. Requiring `:stored` lets the plugin decline both
+cases so it only handles connections that explicitly opt in.
 
 **Upgrading** — The only supported method is `xauth-fortitoken:stored`.
 If you used `:interactive`, configure and verify the saved credential before
@@ -123,8 +140,13 @@ sudo swanctl --initiate --child example-net --timeout 90
 sudo swanctl --list-sas
 ```
 
-The only prompt is `VPN: FortiToken (6 digits)`. Enter the current code.
-Each invocation of systemd-ask-password has a 30-second timeout. A prompt
+The plugin calls `systemd-ask-password --no-tty`. The agent displays
+`VPN: FortiToken (6 digits)` and accepts the current code. The live test
+used a separate local agent that replied via `systemd-reply-password`.
+The terminal agent above is an alternative. A desktop session can also
+run its own agent. This repository ships no agent or GUI.
+
+The OTP request expires after 30 seconds even with `swanctl --timeout 90`. A prompt
 blocks one charon worker. GNU coreutils `/usr/bin/timeout` supervises the
 helper with a 35-second limit and a two-second kill grace period. The plugin
 allows one active conversation per daemon until charon destroys the XAuth
